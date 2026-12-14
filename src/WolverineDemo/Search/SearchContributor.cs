@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 
 namespace WolverineDemo.Search;
@@ -24,16 +25,20 @@ public abstract class SearchContributor<T> : ISearchContributor where T : class
     /// <summary>À incrémenter quand on change les champs indexés : les lignes plus anciennes sont reconstruites.</summary>
     public abstract int Version { get; }
 
-    protected abstract Guid IdOf(T entity);
+    /// <summary>L'identifiant de l'entité source (traduisible en SQL : sert aussi à paginer la reconstruction).</summary>
+    protected abstract Expression<Func<T, Guid>> Id { get; }
     protected abstract string TenantOf(T entity);
     protected abstract IEnumerable<SearchContribution> Contribute(T entity);
 
-    // --- plomberie non typée, utilisée par l'intercepteur et la reconstruction ---
+    // --- plomberie non typée, utilisée par l'intercepteur, la reconstruction et le seed ---
+    private Func<T, Guid>? _compiledId;
     public Type EntityClrType => typeof(T);
-    Guid ISearchContributor.IdOf(object entity) => IdOf((T)entity);
+    Guid ISearchContributor.IdOf(object entity) => (_compiledId ??= Id.Compile())((T)entity);
     string ISearchContributor.TenantOf(object entity) => TenantOf((T)entity);
     IEnumerable<SearchContribution> ISearchContributor.Contribute(object entity) => Contribute((T)entity);
-    IQueryable<object> ISearchContributor.All(DbContext db) => db.Set<T>();
+
+    async Task<IReadOnlyList<object>> ISearchContributor.PageAsync(DbContext db, int skip, int take, CancellationToken ct) =>
+        await db.Set<T>().AsNoTracking().OrderBy(Id).Skip(skip).Take(take).ToListAsync(ct);
 }
 
 public interface ISearchContributor
@@ -44,7 +49,9 @@ public interface ISearchContributor
     Guid IdOf(object entity);
     string TenantOf(object entity);
     IEnumerable<SearchContribution> Contribute(object entity);
-    IQueryable<object> All(DbContext db);
+
+    /// <summary>Une page d'entités sources, triée par id (pagination stable).</summary>
+    Task<IReadOnlyList<object>> PageAsync(DbContext db, int skip, int take, CancellationToken ct);
 }
 
 public sealed class SearchContributorRegistry(IEnumerable<ISearchContributor> contributors)

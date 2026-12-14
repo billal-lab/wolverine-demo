@@ -10,6 +10,7 @@ using Wolverine.Postgresql;
 using Wolverine.RabbitMQ;
 using WolverineDemo;
 using WolverineDemo.Search;
+using WolverineDemo.Seeding;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -22,6 +23,8 @@ builder.Services.AddSingleton<ISearchContributor, QuoteSearchContributor>();
 builder.Services.AddSingleton<SearchContributorRegistry>();
 builder.Services.AddSingleton<SearchIndexInterceptor>();
 builder.Services.AddScoped<SearchIndexRebuilder>();
+builder.Services.AddScoped<DemoDataSeeder>();
+builder.Services.AddScoped<SearchBenchmark>();
 
 builder.Services.AddDbContextWithWolverineIntegration<AppDbContext>((sp, o) => o
     .UseNpgsql(postgres)
@@ -155,6 +158,16 @@ app.MapGet("/search/health", async (SearchIndexRebuilder rebuilder, Cancellation
 
 app.MapPost("/search/rebuild", async (bool? onlyStale, SearchIndexRebuilder rebuilder, CancellationToken ct) =>
     Results.Ok(await rebuilder.RebuildAsync(onlyStale ?? false, ct)));
+
+// ---------- Volume ----------
+
+// Génère N dossiers réalistes (+ devis + lignes d'index) via COPY. Ex : POST /seed?dossiers=300000
+app.MapPost("/seed", async (int? dossiers, int? seed, DemoDataSeeder seeder, CancellationToken ct) =>
+    Results.Ok(await seeder.SeedAsync(dossiers ?? 300_000, seed ?? 42, ct)));
+
+// Mesure la recherche sur des termes réels du tenant. Ex : GET /search/benchmark?tenant=t1
+app.MapGet("/search/benchmark", async (string? tenant, int? samples, SearchBenchmark bench, CancellationToken ct) =>
+    Results.Ok(await bench.RunAsync(tenant ?? "t1", samples ?? 30, ct)));
 
 // Ce qui a réellement été commité en base, et le contenu des tables Wolverine.
 app.MapGet("/state", async (AppDbContext db) =>

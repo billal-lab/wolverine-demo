@@ -17,9 +17,11 @@ public sealed class SearchIndexSetup(IServiceScopeFactory scopes, ILogger<Search
             CREATE EXTENSION IF NOT EXISTS btree_gin;
             CREATE INDEX IF NOT EXISTS ix_search_entries_text
                 ON search.entries USING gin (tenant_id, entity_type, view_key, text gin_trgm_ops);
+            CREATE INDEX IF NOT EXISTS ix_search_entries_entity
+                ON search.entries (entity_type, entity_id, view_key);
             """, ct);
 
-        logger.LogInformation("[Search] Extensions pg_trgm/btree_gin et index GIN trigramme prêts");
+        logger.LogInformation("[Search] Extensions pg_trgm/btree_gin, index GIN trigramme et index entité prêts");
     }
 
     public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
@@ -31,7 +33,7 @@ public sealed class SearchIndexSetup(IServiceScopeFactory scopes, ILogger<Search
 /// </summary>
 public sealed class SearchIndexRebuilder(AppDbContext db, SearchContributorRegistry registry, ILogger<SearchIndexRebuilder> logger)
 {
-    private const int BatchSize = 500;
+    private const int BatchSize = 2000;
 
     /// <summary>Par source : nombre de lignes produites par une ancienne version du contributeur.</summary>
     public async Task<Dictionary<string, object>> HealthAsync(CancellationToken ct)
@@ -61,11 +63,11 @@ public sealed class SearchIndexRebuilder(AppDbContext db, SearchContributorRegis
             var count = 0;
             for (var page = 0; ; page++)
             {
-                var batch = await contributor.All(db).AsNoTracking().Skip(page * BatchSize).Take(BatchSize).ToListAsync(ct);
+                // Pagination triée par id (stable) ; une requête pour charger les lignes existantes du lot.
+                var batch = await contributor.PageAsync(db, page * BatchSize, BatchSize, ct);
                 if (batch.Count == 0) break;
 
-                foreach (var entity in batch)
-                    await SearchIndexWriter.ApplyAsync(db, contributor, entity, deleted: false, ct);
+                await SearchIndexWriter.ApplyManyAsync(db, contributor, batch.Select(e => (e, false)).ToList(), ct);
 
                 await db.SaveChangesAsync(ct);   // un lot = une transaction
                 db.ChangeTracker.Clear();

@@ -131,8 +131,9 @@ Une table `search.entries`, indexée en GIN trigramme (`pg_trgm`) :
 - **Chaque module n'écrit que ses lignes** (clé = source + source_id + entité + vue) : pas d'écrasement entre modules.
 - **Une seule normalisation** (`Search/SearchTextNormalizer.cs`), utilisée à l'écriture **et** pour les mots de la requête.
 - **La requête** (`Search/SearchIndex.cs`) renvoie un `IQueryable` composable. La recherche, la jointure avec les dossiers,
-  les filtres, le tri par pertinence et la pagination tiennent en **une seule requête SQL** (`GROUP BY … HAVING` : chaque mot
-  doit être trouvé, quelle que soit la source).
+  les filtres, le tri par pertinence et la pagination tiennent en **une seule requête SQL** : préfiltre sur le mot le plus
+  discriminant, puis `GROUP BY … HAVING` (chaque mot doit être trouvé, quelle que soit la source).
+  Voir [la section Volume](#volume--300-000-dossiers) pour le pourquoi.
 
 ### Scénarios (vérifiés)
 
@@ -164,15 +165,60 @@ Limites connues :
   ne marquerait pas forcément le dossier comme modifié : il faudrait alors un contributeur sur cette entité.
 - Mots de moins de 3 caractères : l'index trigramme ne s'applique pas.
 
-### Performance mesurée (400 000 lignes d'index)
+### Volume : 300 000 dossiers
 
-| Recherche | Plan | Temps |
-|---|---|---|
-| Sélective (bout de référence, nom rare) | `Bitmap Index Scan on ix_search_entries_text` | **~3 ms** |
-| Mot très courant (« lyon » = 20 % des lignes) | Parcours complet parallèle (choix normal du planificateur) | ~90 ms |
+```bash
+curl -X POST "http://localhost:5099/seed?dossiers=300000"     # ~45 s
+curl "http://localhost:5099/search/benchmark?tenant=t1"       # gros tenant (~150 000 dossiers)
+```
 
-Pour les mots très courants, les parades sont un plafond sur les correspondances et une longueur minimale.
-À mesurer sur le volume réel.
+Le seed (`Seeding/DemoDataSeeder.cs`) génère des données réalistes avec Bogus :
+- noms français et ~20 % espagnols, e-mails, villes, références `CCT-aaaamm-ttt-nnnnn` ;
+- 0 à 3 devis par dossier, et une note mandataire sur 30 % des dossiers ;
+- 20 tenants, dont un gros client (t1 ≈ 50 %), 3 moyens et 16 petits.
+
+L'insertion se fait par `COPY` binaire. COPY contourne EF, donc l'intercepteur : les lignes d'index sont calculées avec **les mêmes
+contributeurs et la même normalisation** que l'application, et insérées **dans la même transaction** que les données.
+C'est le modèle à suivre pour tout import en masse.
+
+Résultat : 300 000 dossiers, 449 463 devis, **1 498 926 lignes d'index** en ~43 s.
+
+### Performance mesurée (tenant t1 : 149 716 dossiers, 747 256 lignes d'index, 60 requêtes par cas)
+
+Chaque requête est la vraie requête de l'écran : index, jointure, tri par pertinence et page de 20.
+
+| Saisie | Exemple | p50 | p95 |
+|---|---|---|---|
+| Référence complète | `CCT-202503-001-99206` | 83 ms | 108 ms |
+| Fin de référence | `99206` | 9 ms | 11 ms |
+| Nom de famille | `Razo` | 22 ms | 40 ms |
+| Prénom + nom | `Roberto Razo` | 9 ms | 23 ms |
+| Nom + ville | `Razo Ponferrada` | 22 ms | 29 ms |
+| Début d'e-mail | `Roberto.Razo` | 5 ms | 22 ms |
+| Numéro de devis | `DEV-2026-306327` | 11 ms | 16 ms |
+| Nom + numéro de devis (2 modules) | `Faure DEV-2026-306327` | 9 ms | 25 ms |
+| Ville seule (mot courant) | `Ponferrada` | 28 ms | 33 ms |
+| Prénom seul (mot courant) | `Roberto` | 8 ms | 27 ms |
+
+Petit tenant (4 679 dossiers) : tout est sous **25 ms** au p95.
+Reconstruction complète de l'index (750 000 entités, 1,5 M lignes, via EF par lots de 2 000) : **~2 min 50 s**.
+
+#### Ce que le volume a révélé, et le correctif
+
+La première version préfiltrait avec un **OR** sur tous les mots. `CCT-202406-001-46229` est découpé en `cct 202406 001 46229`,
+et `cct` et `001` sont présents dans **toutes** les références du tenant : Postgres regroupait ~750 000 lignes,
+soit **2,4 s** pour une référence et **1,5 s** pour un numéro de devis (`dev` est dans toutes les lignes de devis).
+
+Le correctif (`Search/SearchIndex.cs`) :
+1. **Préfiltrer avec le mot le plus discriminant** (le plus long, à égalité celui qui a le plus de chiffres), via l'index GIN trigramme.
+2. **Plafonner les candidats** (`MaxCandidates = 5000`) pour les saisies trop vagues.
+3. Sur les seules lignes de ces candidats (index btree `entity_type, entity_id, view_key`), **vérifier que chaque mot est trouvé**,
+   quelle que soit la source.
+
+Résultat : référence complète de 2 400 à **83 ms**, numéro de devis de 1 500 à **9 ms**.
+
+Pistes si nécessaire : pour une référence complète, préfiltrer sur la phrase entière (encore plus sélective) ;
+et côté écran, inviter à préciser la recherche quand le plafond de candidats est atteint.
 
 ### Endpoints
 
@@ -184,6 +230,8 @@ Pour les mots très courants, les parades sont un plafond sur les correspondance
 | `GET /search/dossiers?q=…&view=installateur\|mandataire` | recherche (renvoie aussi le SQL généré) |
 | `GET /search/entries/{dossierId}` | les lignes d'index d'un dossier |
 | `GET /search/health` · `POST /search/rebuild?onlyStale=true` | état et reconstruction de l'index |
+| `POST /seed?dossiers=300000&seed=42` | génère le volume (COPY + index) |
+| `GET /search/benchmark?tenant=t1&samples=30` | mesure p50 / p95 par type de saisie |
 
 ## Docs
 

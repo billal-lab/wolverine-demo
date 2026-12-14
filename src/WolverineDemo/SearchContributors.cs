@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using WolverineDemo.Search;
 
 namespace WolverineDemo;
@@ -13,7 +14,7 @@ public sealed class DossierSearchContributor : SearchContributor<Dossier>
     public override string Source => "dossier";
     public override int Version => 1;
 
-    protected override Guid IdOf(Dossier d) => d.Id;
+    protected override Expression<Func<Dossier, Guid>> Id => d => d.Id;
     protected override string TenantOf(Dossier d) => d.TenantId;
 
     protected override IEnumerable<SearchContribution> Contribute(Dossier d)
@@ -33,7 +34,7 @@ public sealed class QuoteSearchContributor : SearchContributor<Quote>
     public override string Source => "quotes";
     public override int Version => 1;
 
-    protected override Guid IdOf(Quote q) => q.Id;
+    protected override Expression<Func<Quote, Guid>> Id => q => q.Id;
     protected override string TenantOf(Quote q) => q.TenantId;
 
     protected override IEnumerable<SearchContribution> Contribute(Quote q) =>

@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Bogus" Version="35.6.5" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="11.0.0" />
     <PackageReference Include="WolverineFx" Version="7.1.1" />
     <PackageReference Include="WolverineFx.EntityFrameworkCore" Version="7.1.1" />
