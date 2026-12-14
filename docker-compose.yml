@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: wolverine_demo
+    ports:
+      - "55432:5432"
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    ports:
+      - "55672:5672"    # AMQP
+      - "55673:15672"   # UI : http://localhost:55673 (guest / guest)

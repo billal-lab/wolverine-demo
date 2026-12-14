@@ -1,0 +1,13 @@
+@base = http://localhost:5099
+
+### 1. Cas nominal : dossier + facture + email
+POST {{base}}/dossiers?reference=DOS-001
+
+### 2. Le handler publie l'event PUIS plante : rien n'est commité, rien n'est envoyé
+POST {{base}}/dossiers?reference=DOS-002&fail=true
+
+### 3. Billing plante à chaque fois : dossier + email OK, facture absente, message en dead letter
+POST {{base}}/dossiers?reference=DOS-003-FAIL-BILLING
+
+### État réel en base (attendre ~5 s après le scénario 3 que les retries soient épuisés)
+GET {{base}}/state
