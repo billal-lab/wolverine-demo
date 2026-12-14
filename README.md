@@ -1,9 +1,12 @@
-# Démo Wolverine : messaging + outbox/inbox transactionnelles
+# Démo Wolverine : messaging, outbox/inbox transactionnelles et recherche full-text
 
 .NET 11 · Wolverine 7.1 · PostgreSQL · RabbitMQ · EF Core
 
-Objectif : montrer que Wolverine fait **du messaging** (pas seulement médiateur) et qu'il est **atomique** :
-les données métier et les messages publiés sont commités ensemble, ou pas du tout.
+Objectifs :
+1. Montrer que Wolverine fait **du messaging** (pas seulement médiateur) et qu'il est **atomique** :
+   les données métier et les messages publiés sont commités ensemble, ou pas du tout.
+2. Montrer une **recherche full-text robuste** sur Postgres : beaucoup de champs, plusieurs modules,
+   une vue par profil, et un index jamais désynchronisé ([section Recherche](#recherche-full-text--index-alimenté-dans-la-même-transaction)).
 
 ## Lancer
 
@@ -104,6 +107,83 @@ select id, status, message_type, received_at from wolverine.wolverine_incoming_e
 select * from wolverine.wolverine_outgoing_envelopes;
 select message_type, exception_message from wolverine.wolverine_dead_letters;
 ```
+
+## Recherche full-text : index alimenté dans la même transaction
+
+Problème : un dossier doit être trouvable par **beaucoup de champs** (référence, bénéficiaire, e-mail, ville…),
+dont certains viennent **d'autres modules** (numéros de devis…), et certains ne sont visibles **que dans une vue**
+(installateur / mandataire). Et l'index ne doit **jamais** être désynchronisé.
+
+### Le principe
+
+Une table `search.entries`, indexée en GIN trigramme (`pg_trgm`) :
+
+| source | view_key | text |
+|---|---|---|
+| dossier | installateur | `cct 202612 581 00006 jean dupont jean dupont mail fr lyon` |
+| dossier | mandataire | `cct 202612 581 00006 jean dupont jean dupont mail fr lyon lot alpha` |
+| quotes | installateur | `dev 2026 0042` |
+| quotes | mandataire | `dev 2026 0042` |
+
+- **Chaque module déclare ce qui est cherchable** (`SearchContributors.cs`). C'est le seul code métier à écrire.
+- **Un intercepteur EF** (`Search/SearchIndexInterceptor.cs`) recalcule les lignes des entités modifiées
+  **dans le même `SaveChanges`**. Personne n'a d'appel à faire (ni à oublier), et l'index suit les commits et les rollbacks.
+- **Chaque module n'écrit que ses lignes** (clé = source + source_id + entité + vue) : pas d'écrasement entre modules.
+- **Une seule normalisation** (`Search/SearchTextNormalizer.cs`), utilisée à l'écriture **et** pour les mots de la requête.
+- **La requête** (`Search/SearchIndex.cs`) renvoie un `IQueryable` composable. La recherche, la jointure avec les dossiers,
+  les filtres, le tri par pertinence et la pagination tiennent en **une seule requête SQL** (`GROUP BY … HAVING` : chaque mot
+  doit être trouvé, quelle que soit la source).
+
+### Scénarios (vérifiés)
+
+| Action | Recherche | Résultat |
+|---|---|---|
+| Dossier Jean Dupont, Lyon | `dupont` | ✅ trouvé |
+| + devis `DEV-2026-0042` (module Quotes) | `Dupont DEV-2026-0042` | ✅ trouvé : les mots viennent de **deux modules** |
+| Dossier José Muñoz, Saint-Étienne | `munoz etienne` | ✅ trouvé (accents, tirets) |
+| Note mandataire « lot alpha » | `alpha` en vue installateur | ❌ rien : la note n'est pas visible pour lui |
+| | `alpha` en vue mandataire | ✅ trouvé |
+| Bénéficiaire renommé en Martin | `dupont` / `martin 0042` | ❌ rien / ✅ trouvé, **immédiatement** |
+| Devis supprimé | `0042` | ❌ rien, ses lignes sont supprimées |
+| Création qui plante (`fail=true`) | `fantome` | ❌ rien : rollback de la donnée **et** de l'index |
+
+### Robustesse
+
+| Cas de panne | Réponse |
+|---|---|
+| Désynchronisation | Impossible : même transaction que la donnée |
+| Mise à jour oubliée dans un nouveau flux | L'intercepteur s'applique à tout `SaveChanges` |
+| Écrasement entre modules | Chaque module ne touche que ses lignes (`source`, `source_id`) |
+| Ajout d'un champ cherchable | `Version` du contributeur + `POST /search/rebuild?onlyStale=true` (`GET /search/health` montre les lignes à reconstruire) |
+| Accents et ponctuation différents entre écriture et lecture | Une seule fonction de normalisation |
+
+Limites connues :
+- `ExecuteUpdate`, `ExecuteDelete` et le SQL brut **contournent l'intercepteur**. Il faut une règle d'équipe et un test
+  d'architecture, ou un job de réconciliation.
+- Le bénéficiaire est un **type complexe** EF (`ComplexProperty`). Avec une entité *owned* ou une table séparée, une modification
+  ne marquerait pas forcément le dossier comme modifié : il faudrait alors un contributeur sur cette entité.
+- Mots de moins de 3 caractères : l'index trigramme ne s'applique pas.
+
+### Performance mesurée (400 000 lignes d'index)
+
+| Recherche | Plan | Temps |
+|---|---|---|
+| Sélective (bout de référence, nom rare) | `Bitmap Index Scan on ix_search_entries_text` | **~3 ms** |
+| Mot très courant (« lyon » = 20 % des lignes) | Parcours complet parallèle (choix normal du planificateur) | ~90 ms |
+
+Pour les mots très courants, les parades sont un plafond sur les correspondances et une longueur minimale.
+À mesurer sur le volume réel.
+
+### Endpoints
+
+| | |
+|---|---|
+| `POST /dossiers?reference=…&firstName=…&lastName=…&email=…&city=…&mandataireNote=…` | crée un dossier |
+| `PUT /dossiers/{id}/beneficiary?…` | renomme le bénéficiaire |
+| `POST /dossiers/{id}/quotes?number=…` / `DELETE /quotes/{id}` | ajoute / supprime un devis |
+| `GET /search/dossiers?q=…&view=installateur\|mandataire` | recherche (renvoie aussi le SQL généré) |
+| `GET /search/entries/{dossierId}` | les lignes d'index d'un dossier |
+| `GET /search/health` · `POST /search/rebuild?onlyStale=true` | état et reconstruction de l'index |
 
 ## Docs
 

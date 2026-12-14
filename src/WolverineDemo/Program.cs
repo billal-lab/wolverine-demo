@@ -9,13 +9,23 @@ using Wolverine.Persistence;
 using Wolverine.Postgresql;
 using Wolverine.RabbitMQ;
 using WolverineDemo;
+using WolverineDemo.Search;
 
 var builder = WebApplication.CreateBuilder(args);
 
 var postgres = builder.Configuration.GetConnectionString("postgres")!;
 var rabbit = builder.Configuration.GetConnectionString("rabbitmq")!;
 
-builder.Services.AddDbContextWithWolverineIntegration<AppDbContext>(o => o.UseNpgsql(postgres));
+// Recherche : contributeurs (un par module), registre, intercepteur EF, setup de l'index, reconstruction
+builder.Services.AddSingleton<ISearchContributor, DossierSearchContributor>();
+builder.Services.AddSingleton<ISearchContributor, QuoteSearchContributor>();
+builder.Services.AddSingleton<SearchContributorRegistry>();
+builder.Services.AddSingleton<SearchIndexInterceptor>();
+builder.Services.AddScoped<SearchIndexRebuilder>();
+
+builder.Services.AddDbContextWithWolverineIntegration<AppDbContext>((sp, o) => o
+    .UseNpgsql(postgres)
+    .AddInterceptors(sp.GetRequiredService<SearchIndexInterceptor>()));
 
 builder.Host.UseWolverine(opts =>
 {
@@ -63,15 +73,20 @@ builder.Host.UseWolverine(opts =>
 });
 
 builder.Services.AddResourceSetupOnStartup();
+builder.Services.AddHostedService<SearchIndexSetup>();   // après la création des tables
 
 var app = builder.Build();
 
 // Crée un dossier. ?fail=true => le handler plante APRÈS avoir publié l'event.
-app.MapPost("/dossiers", async (string reference, bool? fail, IMessageBus bus) =>
+app.MapPost("/dossiers", async (
+    string reference, bool? fail,
+    string? firstName, string? lastName, string? email, string? city, string? mandataireNote,
+    IMessageBus bus) =>
 {
     try
     {
-        var id = await bus.InvokeAsync<Guid>(new CreateDossier(reference, fail ?? false));
+        var id = await bus.InvokeAsync<Guid>(new CreateDossier(
+            reference, fail ?? false, firstName, lastName, email, city, mandataireNote));
         return Results.Ok(new { id, reference });
     }
     catch (Exception ex)
@@ -79,6 +94,67 @@ app.MapPost("/dossiers", async (string reference, bool? fail, IMessageBus bus) =
         return Results.Problem(ex.Message, statusCode: 500);
     }
 });
+
+// ---------- Recherche ----------
+
+app.MapPut("/dossiers/{id:guid}/beneficiary", async (Guid id, string? firstName, string? lastName, string? email, string? city, IMessageBus bus) =>
+{
+    await bus.InvokeAsync(new UpdateBeneficiary(id, firstName, lastName, email, city));
+    return Results.NoContent();
+});
+
+app.MapPost("/dossiers/{id:guid}/quotes", async (Guid id, string number, IMessageBus bus) =>
+    Results.Ok(new { quoteId = await bus.InvokeAsync<Guid>(new AddQuote(id, number)) }));
+
+app.MapDelete("/quotes/{id:guid}", async (Guid id, IMessageBus bus) =>
+{
+    await bus.InvokeAsync(new DeleteQuote(id));
+    return Results.NoContent();
+});
+
+// Recherche de dossiers : UNE requête SQL (index + jointure + filtres + tri + pagination).
+app.MapGet("/search/dossiers", async (string q, string? view, string? tenant, int? take, AppDbContext db, CancellationToken ct) =>
+{
+    var tenantId = tenant ?? "t1";
+    var matches = SearchIndex.Match(db, tenantId, "dossier", view ?? SearchViews.Installateur, q);
+
+    var query =
+        from m in matches
+        join d in db.Dossiers on m.EntityId equals d.Id
+        where d.TenantId == tenantId               // + ici, les clauses de visibilité habituelles
+        orderby m.Score descending, d.CreatedAt descending
+        select new
+        {
+            d.Id,
+            d.Reference,
+            beneficiary = d.Beneficiary.FirstName + " " + d.Beneficiary.LastName,
+            d.Beneficiary.City,
+            score = Math.Round(m.Score, 3)
+        };
+
+    return Results.Ok(new
+    {
+        q,
+        view = view ?? SearchViews.Installateur,
+        words = SearchTextNormalizer.Words(q),
+        sql = query.Take(take ?? 20).ToQueryString(),
+        results = await query.Take(take ?? 20).ToListAsync(ct)
+    });
+});
+
+// Les lignes d'index d'un dossier : qui contribue quoi, pour quelle vue.
+app.MapGet("/search/entries/{dossierId:guid}", async (Guid dossierId, AppDbContext db) =>
+    Results.Ok(await db.SearchEntries
+        .Where(e => e.EntityType == "dossier" && e.EntityId == dossierId)
+        .OrderBy(e => e.Source).ThenBy(e => e.ViewKey)
+        .Select(e => new { e.Source, e.SourceId, e.ViewKey, e.Text, e.Version })
+        .ToListAsync()));
+
+app.MapGet("/search/health", async (SearchIndexRebuilder rebuilder, CancellationToken ct) =>
+    Results.Ok(await rebuilder.HealthAsync(ct)));
+
+app.MapPost("/search/rebuild", async (bool? onlyStale, SearchIndexRebuilder rebuilder, CancellationToken ct) =>
+    Results.Ok(await rebuilder.RebuildAsync(onlyStale ?? false, ct)));
 
 // Ce qui a réellement été commité en base, et le contenu des tables Wolverine.
 app.MapGet("/state", async (AppDbContext db) =>

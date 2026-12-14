@@ -1,5 +1,7 @@
 @base = http://localhost:5099
 
+######## Messaging + outbox ########
+
 ### 1. Cas nominal : dossier + facture + email
 POST {{base}}/dossiers?reference=DOS-001
 
@@ -11,3 +13,47 @@ POST {{base}}/dossiers?reference=DOS-003-FAIL-BILLING
 
 ### État réel en base (attendre ~5 s après le scénario 3 que les retries soient épuisés)
 GET {{base}}/state
+
+
+######## Recherche ########
+
+### Créer un dossier avec bénéficiaire (copier l'id retourné dans @dossier)
+POST {{base}}/dossiers?reference=CCT-202612-581-00006&firstName=Jean&lastName=Dupont&email=jean.dupont@mail.fr&city=Lyon&mandataireNote=lot alpha
+
+@dossier = 00000000-0000-0000-0000-000000000000
+
+### Ajouter un devis (module Quotes) : son numéro rend le dossier trouvable
+POST {{base}}/dossiers/{{dossier}}/quotes?number=DEV-2026-0042
+
+### Par le nom du bénéficiaire
+GET {{base}}/search/dossiers?q=dupont
+
+### Mots venant de deux modules (bénéficiaire + devis)
+GET {{base}}/search/dossiers?q=Dupont DEV-2026-0042
+
+### Note visible du mandataire seulement : rien côté installateur…
+GET {{base}}/search/dossiers?q=alpha&view=installateur
+
+### … trouvé côté mandataire
+GET {{base}}/search/dossiers?q=alpha&view=mandataire
+
+### Renommer le bénéficiaire : l'index suit immédiatement
+PUT {{base}}/dossiers/{{dossier}}/beneficiary?firstName=Jean&lastName=Martin&city=Lyon
+
+### dupont ne trouve plus rien, martin oui
+GET {{base}}/search/dossiers?q=martin
+
+### Les lignes d'index du dossier (qui contribue quoi, pour quelle vue)
+GET {{base}}/search/entries/{{dossier}}
+
+### Création qui plante : ni dossier, ni ligne d'index
+POST {{base}}/dossiers?reference=CCT-X&firstName=Fantome&fail=true
+
+###
+GET {{base}}/search/dossiers?q=fantome
+
+### État de l'index (lignes produites par une ancienne version de contributeur)
+GET {{base}}/search/health
+
+### Reconstruction (seulement les sources dont la version a changé)
+POST {{base}}/search/rebuild?onlyStale=true
